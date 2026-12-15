@@ -20,11 +20,13 @@ import com.google.common.collect.Iterables;
 import com.google.common.collect.PeekingIterator;
 import com.google.common.primitives.Ints;
 import com.google.common.util.concurrent.ListenableFuture;
+import io.trino.memory.context.CoarseGrainLocalMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.WorkProcessor.ProcessState;
 import io.trino.operator.WorkProcessor.Transformation;
 import io.trino.operator.WorkProcessor.TransformationState;
 import io.trino.operator.window.FrameInfo;
+import io.trino.operator.window.MappedWindowFunction;
 import io.trino.operator.window.Partitioner;
 import io.trino.operator.window.PartitionerSupplier;
 import io.trino.operator.window.PatternRecognitionPartitioner;
@@ -58,6 +60,7 @@ import static com.google.common.collect.Iterators.peekingIterator;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.concurrent.MoreFutures.asVoid;
 import static io.airlift.concurrent.MoreFutures.checkSuccess;
+import static io.trino.memory.context.CoarseGrainLocalMemoryContext.DEFAULT_GRANULARITY;
 import static io.trino.operator.PositionSearcher.findEndPosition;
 import static io.trino.operator.WorkProcessor.TransformationState.needsMoreData;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
@@ -208,6 +211,8 @@ public class WindowOperator
     private final List<Type> outputTypes;
     private final int[] outputChannels;
     private final List<WindowFunction> windowFunctions;
+    private final List<MappedWindowFunction> mappedWindowFunctions;
+    private final LocalMemoryContext windowFunctionsMemoryContext;
     private final List<FrameInfo> frames;
     private final WindowInfo.DriverWindowInfoBuilder windowInfo;
     private final AtomicReference<WindowInfo> driverWindowInfo = new AtomicReference<>(WindowInfo.emptyInfo());
@@ -262,9 +267,12 @@ public class WindowOperator
 
         this.operatorContext = operatorContext;
         this.outputChannels = Ints.toArray(outputChannels);
-        this.windowFunctions = windowFunctionDefinitions.stream()
+        this.mappedWindowFunctions = windowFunctionDefinitions.stream()
                 .map(WindowFunctionDefinition::createWindowFunction)
                 .collect(toImmutableList());
+        this.windowFunctions = ImmutableList.copyOf(mappedWindowFunctions);
+        this.windowFunctionsMemoryContext = new CoarseGrainLocalMemoryContext(operatorContext.aggregateUserMemoryContext().newLocalMemoryContext(WindowFunction.class.getSimpleName()), DEFAULT_GRANULARITY);
+        mappedWindowFunctions.forEach(function -> function.setMemoryUpdater(this::updateWindowFunctionsMemoryUsage));
         if (windowFunctionDefinitions.stream().anyMatch(definition -> definition.getFrameInfo().isPresent())) {
             this.frames = windowFunctionDefinitions.stream()
                     .map(functionDefinition -> functionDefinition.getFrameInfo().get())
@@ -426,6 +434,15 @@ public class WindowOperator
     public void finishMemoryRevoke()
     {
         spillablePagesToPagesIndexes.get().finishRevokeMemory();
+    }
+
+    private void updateWindowFunctionsMemoryUsage()
+    {
+        long bytes = 0;
+        for (MappedWindowFunction function : mappedWindowFunctions) {
+            bytes += function.getEstimatedSize();
+        }
+        windowFunctionsMemoryContext.setBytes(bytes);
     }
 
     private static class PagesIndexWithHashStrategies
@@ -602,6 +619,8 @@ public class WindowOperator
             public ProcessState<WindowPartition> process()
             {
                 if (partitionStart == pagesIndex.getPositionCount()) {
+                    mappedWindowFunctions.forEach(MappedWindowFunction::release);
+                    updateWindowFunctionsMemoryUsage();
                     return ProcessState.finished();
                 }
 
@@ -653,6 +672,7 @@ public class WindowOperator
             while (!pageBuilder.isFull() && partition.hasNext()) {
                 partition.processNextRow(pageBuilder);
             }
+            updateWindowFunctionsMemoryUsage();
             if (!pageBuilder.isFull()) {
                 return needsMoreData();
             }
